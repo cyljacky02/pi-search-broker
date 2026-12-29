@@ -77,3 +77,13 @@ test('an unlistable key folder keeps the last Accounts', { skip: process.getuid?
     try { assert.equal((await search()).status, 200); } finally { chmodSync(dir, 0o700); }
   });
 });
+
+test('A key added while serving is redacted from Provider errors, also without a recognisable prefix', async () => {
+  const uuid = '0f8fad5b-d9cb-469f-a165-70867728950e'; // real Exa keys look like this
+  const upstream = async (_u, o) => json({ error: `cannot use ${keyOf(o)} here`, tag: 'INVALID_REQUEST_BODY' }, 400);
+  await withKeys(K(1), upstream, async ({ search, file }) => {
+    writeFileSync(file, uuid);
+    await settled();
+    assert.match(await (await search()).text(), /cannot use \[redacted\] here/);
+  });
+});

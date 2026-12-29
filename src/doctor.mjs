@@ -160,7 +160,7 @@ export async function runDoctor({ config, configError, control, env = process.en
   }
   const inConfig = PROVIDER_NAMES.map((p) => `${config.accounts.filter((a) => a.provider === p).length} ${PROVIDERS[p].label}`).join(' and ');
   add('ok', `Broker config structure valid: ${inConfig} account(s) in config.json`);
-  add('info', 'Key files and provider credentials are read only at local Gateway startup; doctor reads neither.');
+  add('info', 'Only the Gateway reads key files (live) and provider credentials; doctor reads neither.');
   if (config.attemptTimeoutMs !== undefined && config.attemptTimeoutMs < 20000) {
     add('warn', `attemptTimeoutMs is ${config.attemptTimeoutMs} ms; slow searches will time out. Remove it to use the 30 s per-route default.`);
   }

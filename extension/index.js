@@ -1,10 +1,9 @@
-// pi extension: runs the search broker inside pi and points pi-web-access at it.
+// pi extension: makes sure the search broker's background Gateway runs and points pi-web-access at it.
 // Lifecycle follows docs/extensions.md "Long-lived resources and shutdown": nothing starts in the factory;
 // the gateway is acquired on session_start and released on session_shutdown (ref-counted per process).
-// pi's own /reload re-runs shutdown + start, which re-reads the broker config.
 // The host decides this process's role; the extension only shows what it decided (see host.mjs for the view).
 import { getHost as processHost } from '../src/host.mjs';
-import { statusLine, offlineLine } from '../src/format.mjs';
+import { statusLine, offlineLine, outages, outageText } from '../src/format.mjs';
 import { formatChecks } from '../src/doctor.mjs';
 import { COMMAND_NAMES, TAKES_ACCOUNT, usage, parseCommand, runCommand } from '../src/commands.mjs';
 
@@ -21,6 +20,7 @@ export function createExtension({ getHost = processHost } = {}) {
   return function piSearchBroker(pi) {
     let sessionHoldsHost = false;
     let accountIds = [];
+    let announced = new Set(); // problems this session was already told about and that still exist
 
     async function refreshFooter(ctx, view) {
       if (!sessionHoldsHost || !ctx?.hasUI) return;
@@ -29,10 +29,24 @@ export function createExtension({ getHost = processHost } = {}) {
         snapshot = await view.control.status();
         accountIds = snapshot.accounts.map((a) => a.id); // for /broker completions, offline too
       } catch { /* no status to show */ }
+      if (snapshot && view.role !== 'offline') announce(ctx, snapshot);
       const text = view?.role === 'offline' ? offlineLine(view.issue?.reason)
         : snapshot ? statusLine(snapshot, { mode: view.control.mode })
           : view?.role === 'unconfigured' ? 'search: broker not configured' : 'search: broker offline';
       ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme?.fg ? ctx.ui.theme.fg('dim', text) : text);
+    }
+
+    /** Tell this session about each problem once; one that went away and came back is news again. */
+    function announce(ctx, snapshot) {
+      const problems = [
+        ...outages(snapshot).map((o) => ({ id: `down:${o.provider}`, text: outageText(o), level: 'error' })),
+        ...(snapshot.keyWarnings ?? []).map((w) => ({ id: `Search broker: ${w}`, text: `Search broker: ${w}`, level: 'warning' }))
+      ];
+      if (!snapshot.accounts.length) {
+        problems.push({ id: 'no-keys', level: 'warning', text: 'Search broker: no API keys yet. Put them in keys/exa.txt or keys/tavily.txt, one per line; they are used as soon as you save.' });
+      }
+      for (const p of problems) if (!announced.has(p.id)) ctx.ui.notify(p.text, p.level);
+      announced = new Set(problems.map((p) => p.id));
     }
 
     function say(ctx, message, type = 'info') {
@@ -47,7 +61,7 @@ export function createExtension({ getHost = processHost } = {}) {
       else { sessionHoldsHost = true; view = await host.acquire(); }
       // Startup notes go to the UI only: in print mode they would end up in pi's output.
       if (ctx?.hasUI) {
-        for (const note of host.takeNotes()) ctx.ui.notify(note, 'warning');
+        for (const note of host.takeNotes()) { ctx.ui.notify(note, 'warning'); announced.add(note); }
         if (view.issue) ctx.ui.notify(view.issue.message, view.issue.level);
       }
       await refreshFooter(ctx, view);

@@ -70,7 +70,7 @@ The design decisions below are backed by the research notes in [`docs/research/`
 
    The broker's folder lives in pi's agent dir, next to `web-search.json`: `~/.pi/agent`, or `$PI_CODING_AGENT_DIR` when you set that for pi. Set `PI_SEARCH_BROKER_CONFIG` to use another config path. The `keys` folder always sits next to the config.
 
-3. Put your API keys in the key files, one per line, then run `/reload` in pi. The footer shows the remaining credit, for example `search: exa $41.20 (2/3) · tavily 1,840cr (2/2)`.
+3. Put your API keys in the key files, one per line, and save. The footer shows the remaining credit, for example `search: exa $41.20 (2/3) · tavily 1,840cr (2/2)`.
 
 ### Key files
 
@@ -99,16 +99,17 @@ A **key file** is a plain text file in the `keys` folder. Each line holds one AP
 - **Running out.** A key that runs out is parked, not deleted: synced keys until a sync shows credit again, others until the 1st of next month (UTC).
 - **Account ids** are the file name plus the first 8 hex characters of the key's SHA-256, for example `exa-promo-3f9a1c2e`. Removing a line removes its Account, but its saved spend stays in `pool-state.json`; put the key back and the Account continues where it was. Moving a key to another file gives it a new id.
 - **Mistakes are skipped, not fatal.** An unusable line (too short, an example value, control characters, a bad `expires=`, or an `admin=` that is unusable or not on an Exa key) is skipped. A file with a bad settings line, or a bad file name, is skipped as a whole. A key that is already listed in an earlier file (by file name), or used by an Account in `config.json`, is skipped too. pi shows each case by file and line number, never the key. The Gateway only refuses to start when there is no Account at all.
-- **When they are read.** Only the process that runs the Gateway reads key files: when it starts, and before the next request or status after a file changed (once the change is 250 ms old). If there is no Account at all when it starts, it does not serve, and pi waits for `/reload`. Status, `doctor` and joining another process's Gateway never read them. After each read the Gateway writes `keys.index.json` next to the config, which lists the ids and Allocations of the key-file Accounts but no keys, so offline `status` can show them. Accounts in `config.json` are read only at start.
+- **When they are read.** Only the process that runs the Gateway reads key files: when it starts, and before the next request or status after a file changed (once the change is 250 ms old). Status, `doctor` and joining another process's Gateway never read them. After each read the Gateway writes `keys.index.json` next to the config, which lists the ids and Allocations of the key-file Accounts but no keys, so offline `status` can show them. The background process restarts itself after an edit to `config.json`.
 - **Placeholders.** Once key files hold a usable key, Accounts in `config.json` whose key is still an example value (such as `REPLACE_…` from older versions of `init`) are removed from `config.json`. Until then, status lists them as "not set up" and never counts their Allocations as credit.
 - Keys stay only in the key files: they are never copied into `config.json`. Keep the folder out of cloud sync and Git.
 
 ### What the extension does in every pi session
 
-- **Starts the gateway inside pi**, or joins one already running in another pi process. Only one process per machine owns the port; the others are clients and take over automatically when the owner exits. In-process subagents share the same gateway through reference counting.
+- **Runs the gateway in a background process** ([ADR 0003](docs/adr/0003-gateway-runs-in-its-own-process.md)). The first pi process that finds nobody serving starts it; all pi processes share it, and it outlives them. It exits after a day without requests. If it cannot run (no Node binary), a pi process serves instead and another takes over when it exits.
 - **Points pi-web-access at the broker for this pi process.** It sets `EXA_BASE_URL` and `TAVILY_BASE_URL` (which pi-web-access reads on every request and which win over `web-search.json`) and `PI_SEARCH_BROKER_TOKEN`. It never overrides or removes your provider keys. Everything is restored when the last session ends. Commands the agent runs in bash inherit these variables, but the token only works against the loopback gateway. Set `"pi": { "wireEnvironment": false }` to opt out; then the extension also leaves `web-search.json` alone.
 - **Warns at session start** (in the UI) about skipped key-file lines, or if pi-web-access would not authenticate to the broker: wrong key source, or `TAVILY_API_KEY_n` set. It shows the exact fix. It also warns when this process joined a gateway it cannot control (a different gateway token), or could not take the port at all.
 - **Shows remaining credits in the footer** while a Gateway serves (` [shared]` when another pi process owns it). When this process cannot run one, the footer says why instead of showing credit: `search: broker not running (no keys yet)`, or `(see /broker doctor)` for any other reason.
+- **Tells every session when a Provider is down.** If none of a Provider's keys can serve, the footer says `exa DOWN (0/1)` and each session gets one message saying which keys fail and why, at its start or after its next search. New keys are checked as soon as the gateway sees them, without spending credit: Exa with an empty search request, Tavily with its balance sync.
 - **Adds `/broker`:**
 
   ```text
@@ -166,7 +167,7 @@ Optional settings:
 | Account `projectId` | — | Tavily only: sends `X-Project-ID` |
 | `pi.wireEnvironment` | `true` | Whether the extension sets the base URLs and token variable, and fills in `web-search.json` |
 
-After editing `config.json` or key files, run `/reload` in pi. It restarts the extension, which re-reads both.
+Edits to key files are used by the next search. Edits to `config.json`, and updates of the broker itself, are picked up within about 10 seconds: the background process hands its port to a new one without dropping requests. If the new code or config does not load, the old process keeps serving and `broker.log` says why. A changed port or gateway token also needs `/reload` in each open pi session.
 
 ## Standalone mode (no extension)
 
@@ -216,7 +217,7 @@ node src/cli.mjs set-spent tavily-account-1 monthly 230
 
 `set-spent` corrects **the amount already spent** to match the dashboard: USD for Exa, credits for Tavily. Name a hint Allocation, or `month` for this month's spend on any key (what an unknown-balance Exa key shows). It does not set the remaining balance. It also clears the account's disabled state; any separate cooldown remains in effect. On keys whose balance is synced, the next sync replaces local figures anyway.
 
-After changing key files, expiry dates or the account list in `config.json`, run `/reload` in pi, or restart the standalone gateway.
+Changes to key files, expiry dates or the account list in `config.json` need no `/reload`. A standalone gateway (`npm start`) follows key files too, but must be restarted for `config.json`.
 
 ## Security and accuracy limitations
 
@@ -240,7 +241,7 @@ After changing key files, expiry dates or the account list in `config.json`, run
 - Upgrading from 0.7.0: Tavily reports are now treated as lagging by up to an hour, like Exa's 5 minutes.
 - Upgrading from 0.6.x: Provider balances are now synced hourly and applied (`reconcileIntervalMs` defaults to 1 hour; set `0` to keep the old behaviour of never syncing automatically). Exa keys from key files no longer assume $10 a month: without a service key their balance is unknown.
 - Upgrading from 0.5.x or 0.6.0/0.6.1: the broker's folder is now `~/.pi/agent/pi-search-broker` (0.6.0/0.6.1 used `~/.config/pi-search-broker`; earlier releases an older name under `~/.config`). Move your folder there before starting 0.6.2; there is no automatic migration. The `import` command is gone: put keys in key files instead. Accounts already in `config.json` keep working.
-- Upgrading from 0.3.x or 0.4.x: `/reload` switches to the new extension only when no in-process subagent is still using the broker. Otherwise restart pi, so the new extension does not keep running against the older Port owner module.
+- Upgrading from 0.7.x or older: a pi session is still serving with the old code, and `/reload` keeps it. Run `node src/cli.mjs daemon`, which waits for the port, then exit the pi session that has it (`lsof -nP -iTCP:19473 -sTCP:LISTEN` shows its pid). Other open sessions switch over by themselves.
 - `/status` and `/broker status` show the most recent request metadata (provider, account, status, request id, cost). They never show queries.
 
 ## Development
@@ -274,6 +275,7 @@ Layout:
 | `src/control.mjs` | Broker control: one interface (`health`, `status`, `enable`, `disable`, `setSpent`, `reconcile`) with HTTP and offline (read-only, from the state file plus the key-free `keys.index.json`, never key files) adapters here (offline status also lists placeholder Accounts as not set up) and an in-process adapter built by the Gateway; `connectControl` picks HTTP or offline for the CLI |
 | `src/keys.mjs` | Key files: reads `keys/<provider>*.txt` (one Account per key, an optional Exa service key via `admin=`, optional Allocation hints from settings lines, ids from key fingerprints); the key folder a Gateway reads, which saves `keys.index.json` and removes replaced placeholders from `config.json`; reads the index for offline status; creates the key file templates. The only module that reads key files |
 | `src/commands.mjs` | Account commands shared by the CLI and `/broker`: parser, usage text, result formatting |
+| `src/daemon.mjs` | The background process: `startDaemon()` starts it; run directly, it serves and hands its port to a successor when code or `config.json` changes |
 | `src/host.mjs` | Process singleton used by the extension: on first start creates the config and key file templates and fills in missing `web-search.json` key settings; decides with one look at the port whether this process is the Port owner, a client or offline, and hands out one view (`role`, `control`, `issue`, `url`); takeover (not while waiting for keys), environment wiring, and doctor as this process sees it |
 | `src/doctor.mjs` | pi-web-access wiring: checks Gateway access and wiring without resolving Account credentials, reading key files or starting a Gateway, and fills in the key settings `web-search.json` lacks (for the host); words broker-control problems for doctor and the host |
 | `extension/index.js` | The pi extension |

@@ -12,7 +12,7 @@ import {
   SOURCE, sourceOf, creditSlices, drawDown, recordReportSpend, spendInReportLag, recordMonthSpend, monthSpentOf, canSyncBalance
 } from './pool/credit.mjs';
 import {
-  applyFailure, applyReportedCredit, recover, isUsable, healthStatus, enable as enableHealth, disable as disableHealth
+  applyFailure, applyRejection, applyReportedCredit, recover, isUsable, healthStatus, enable as enableHealth, disable as disableHealth
 } from './pool/health.mjs';
 
 /** Why an attempt is possibly billed: it may have reached the provider, but whether it was billed is unknown. */
@@ -263,13 +263,31 @@ export function createAccountPool(accounts, { store, now = () => Date.now(), log
   function recordBalanceCheck(accountId, outcome) {
     const at = now();
     change(accountId, (account, entry) => {
-      if (outcome instanceof Error) { entry.reconcileError = { at: new Date(at).toISOString(), message: outcome.message }; return; }
+      if (outcome instanceof Error) {
+        entry.reconcileError = { at: new Date(at).toISOString(), message: outcome.message };
+        if (outcome.effect) applyRejection(entry, account, outcome, at);
+        return;
+      }
       entry.providerBalance = {
         at: new Date(at).toISOString(), remaining: round6(outcome.remaining), details: outcome.details ?? {},
         spentSince: spendInReportLag(account, entry, at)
       };
       delete entry.reconcileError;
       applyReportedCredit(entry, totalRemaining(creditSlices(account, entry, at, { spentOf: () => 0 })), at);
+    });
+  }
+
+  /** Accounts the Provider has never answered for: no Attempt and no key check so far. */
+  const unproven = () => {
+    refresh();
+    return accounts.filter((a) => { const e = state.accounts[a.id]; return !e.keyCheckedAt && !e.lastSuccessAt && !e.lastFailureAt; });
+  };
+
+  /** Apply a key check ({ status, effect, tag }, see reconcile.mjs checkKey). It is not an Attempt and costs nothing. */
+  function recordKeyCheck(accountId, result) {
+    change(accountId, (account, entry) => {
+      entry.keyCheckedAt = new Date(now()).toISOString();
+      if (result.effect) applyRejection(entry, account, result, now());
     });
   }
 
@@ -346,6 +364,8 @@ export function createAccountPool(accounts, { store, now = () => Date.now(), log
       }
       enableHealth(entry, { clearCooldown: false });
     }),
-    recordBalanceCheck
+    recordBalanceCheck,
+    unproven,
+    recordKeyCheck
   };
 }

@@ -38,6 +38,11 @@ function coolDown(entry, reason, until) {
 /** Apply one failed attempt to the account's state entry. */
 export function applyFailure(entry, account, { status, effect = null, tag = null, retryAfterMs = 0 }, now) {
   entry.failures++;
+  applyRejection(entry, account, { status, effect, tag, retryAfterMs }, now);
+}
+
+/** What the Provider said about the Account, outside the Attempt counts: also used by key checks and balance syncs. */
+export function applyRejection(entry, account, { status, effect = null, tag = null, retryAfterMs = 0 }, now) {
   entry.lastFailureAt = new Date(now).toISOString();
   entry.lastStatus = status;
   entry.lastErrorTag = tag;

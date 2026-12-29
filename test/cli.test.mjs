@@ -254,3 +254,21 @@ test('Offline status lists placeholder Accounts as not set up and counts no cred
     assert.doesNotMatch(text, /\$60/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('daemon waits for the Port, and says so when the background gateway already runs', async () => {
+  const { configPath, cleanup } = await setup();
+  const lines = [];
+  const asked = [];
+  const run = (snapshot) => main(['daemon', '--config', configPath], {
+    out: (l) => lines.push(l), env: {}, connect: async () => ({ status: async () => snapshot }),
+    daemon: async (o) => { asked.push(o); return { pid: 42, notes: [] }; }
+  });
+  try {
+    assert.equal(await run({ accounts: [], background: false }), 0);
+    assert.equal(asked[0].wait, true);
+    assert.match(lines.at(-1), /serving on http:.*pid 42/);
+    assert.equal(await run({ accounts: [], background: true }), 0);
+    assert.equal(asked.length, 1);
+    assert.match(lines.at(-1), /already running/);
+  } finally { await cleanup(); }
+});
