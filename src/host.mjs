@@ -7,8 +7,7 @@
 //  - one Port owner per machine (the fixed loopback port), normally the background process (daemon.mjs); pi processes
 //    are its clients and start it when nobody serves (ensure() is called before each search tool call);
 //  - where the background process cannot run, a pi process serves, and another takes over when it exits;
-//  - the first start creates the config and key file templates (keys.mjs); key files are read only when this process
-//    starts a Gateway (pi startup, /reload, takeover), never while it waits for keys.
+//  - the first start creates the config and key file templates (keys.mjs); only the Gateway reads key files.
 //
 // What the host has decided is one view: { role, control, issue, url }
 //   role     'owner' | 'client' | 'offline' (nobody serves and this process could not) | 'unconfigured' | 'idle'
@@ -33,7 +32,6 @@ const HOST_KEY = Symbol.for('pi-search-broker.host');
 
 /** The offline issue for a Gateway that could not start, worded for the user (never with secrets). */
 function startIssue(err, config) {
-  if (err.code === 'ENOACCOUNTS') return { level: 'warning', reason: OFFLINE_REASON.NO_ACCOUNTS, message: `Search broker: ${err.message}` };
   if (err.code === 'EADDRINUSE') {
     return { level: 'error', reason: OFFLINE_REASON.PORT_TAKEN, message: `Port ${config.gateway.port} is used by another program (not the broker). Change gateway.port.` };
   }
@@ -57,7 +55,6 @@ export class BrokerHost {
   #view = IDLE;
   #gateway = null;      // this process's Gateway while it is the Port owner
   #checkedAt = 0;       // when a client last saw the Port owner answer
-  #waitingForKeys = false; // no Accounts at the last start: key files are read again at /reload, not per search
   #ensuring = null;
   #releasing = null;    // latest zero-reference cleanup, chained after any earlier cleanup
   #savedEnv = null;
@@ -116,7 +113,6 @@ export class BrokerHost {
       await this.#stopGateway();
       this.#restoreEnvironment();
       this.#config = null;
-      this.#waitingForKeys = false;
       this.#view = IDLE;
     })();
     this.#releasing = releasing;
@@ -191,7 +187,7 @@ export class BrokerHost {
     if (this.#view.role === 'client' && this.#now() - this.#checkedAt < PROBE_CACHE_MS) return;
     const remote = httpControl(config, { fetchImpl: this.#fetchImpl });
     if (await this.#join(remote)) return;
-    if (this.refs === 0 || this.#waitingForKeys) return;
+    if (this.refs === 0) return;
     try {
       if (this.#startDaemon && await this.#background()) {
         if (await this.#join(remote)) return;
@@ -202,7 +198,6 @@ export class BrokerHost {
       this.#decide('owner', this.#gateway.control);
     } catch (err) {
       if (err.code === 'EADDRINUSE' && await this.#join(remote)) return;
-      this.#waitingForKeys = err.code === 'ENOACCOUNTS';
       const offline = offlineControl(config, { statePath: this.#statePath, indexPath: keyIndexPathOf(this.#configPath), fetchImpl: this.#fetchImpl });
       this.#decide('offline', offline, startIssue(err, config));
     }

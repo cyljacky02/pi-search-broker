@@ -12,6 +12,9 @@ const STATUS_KEY = 'search-broker';
 const SEARCH_TOOLS = new Set(['web_search', 'fetch_content', 'source_check']);
 const PREFIX = '/broker';
 const USAGE = usage(PREFIX);
+/** Idle sessions look at the broker this often, so an outage reaches them too; the first look catches new key checks. */
+const FIRST_LOOK_MS = 3000;
+const LOOK_MS = 60000;
 // How /broker status names where the numbers came from, by this process's role.
 const STATUS_LABEL = Object.freeze({ owner: 'owner', client: 'client', offline: 'offline, from the state file' });
 
@@ -20,6 +23,7 @@ export function createExtension({ getHost = processHost } = {}) {
   return function piSearchBroker(pi) {
     let sessionHoldsHost = false;
     let accountIds = [];
+    let looking = null; // timer for the next look
     let announced = new Set(); // problems this session was already told about and that still exist
 
     async function refreshFooter(ctx, view) {
@@ -29,7 +33,7 @@ export function createExtension({ getHost = processHost } = {}) {
         snapshot = await view.control.status();
         accountIds = snapshot.accounts.map((a) => a.id); // for /broker completions, offline too
       } catch { /* no status to show */ }
-      if (snapshot && view.role !== 'offline') announce(ctx, snapshot);
+      if (snapshot && view.role !== 'offline') announce(ctx, snapshot, view);
       const text = view?.role === 'offline' ? offlineLine(view.issue?.reason)
         : snapshot ? statusLine(snapshot, { mode: view.control.mode })
           : view?.role === 'unconfigured' ? 'search: broker not configured' : 'search: broker offline';
@@ -37,11 +41,14 @@ export function createExtension({ getHost = processHost } = {}) {
     }
 
     /** Tell this session about each problem once; one that went away and came back is news again. */
-    function announce(ctx, snapshot) {
+    function announce(ctx, snapshot, view) {
       const problems = [
         ...outages(snapshot).map((o) => ({ id: `down:${o.provider}`, text: outageText(o), level: 'error' })),
         ...(snapshot.keyWarnings ?? []).map((w) => ({ id: `Search broker: ${w}`, text: `Search broker: ${w}`, level: 'warning' }))
       ];
+      if (snapshot.background === undefined && view.role === 'client') {
+        problems.push({ id: 'old-owner', level: 'warning', text: 'Search broker: an older pi session is running the broker, so updates and new keys wait for it. Run "node src/cli.mjs daemon" in the broker\'s folder, then exit that session (see README, Upgrading).' });
+      }
       if (!snapshot.accounts.length) {
         problems.push({ id: 'no-keys', level: 'warning', text: 'Search broker: no API keys yet. Put them in keys/exa.txt or keys/tavily.txt, one per line; they are used as soon as you save.' });
       }
@@ -65,9 +72,18 @@ export function createExtension({ getHost = processHost } = {}) {
         if (view.issue) ctx.ui.notify(view.issue.message, view.issue.level);
       }
       await refreshFooter(ctx, view);
+      const look = (ms) => {
+        clearTimeout(looking);
+        looking = setTimeout(async () => {
+          try { await refreshFooter(ctx, await getHost().ensure()); } catch { /* the next look may work */ }
+          if (sessionHoldsHost) look(LOOK_MS);
+        }, ms);
+        looking.unref();
+      };
+      if (ctx?.hasUI && sessionHoldsHost) look(FIRST_LOOK_MS);
     });
 
-    // Owner takeover: if the process that owned the port exited, the next search makes this process the owner.
+    // If nobody serves any more, the next search starts the background Gateway again (or serves from this process).
     pi.on('tool_call', async (event) => {
       if (sessionHoldsHost && SEARCH_TOOLS.has(event.toolName)) await getHost().ensure().catch(() => {});
     });
@@ -79,6 +95,7 @@ export function createExtension({ getHost = processHost } = {}) {
     pi.on('session_shutdown', async (_event, ctx) => {
       if (!sessionHoldsHost) return;
       sessionHoldsHost = false;
+      clearTimeout(looking);
       try { ctx?.ui?.setStatus(STATUS_KEY, undefined); } catch { /* UI may be gone */ }
       await getHost().release();
     });

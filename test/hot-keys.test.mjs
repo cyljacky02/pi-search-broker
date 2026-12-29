@@ -87,3 +87,18 @@ test('A key added while serving is redacted from Provider errors, also without a
     assert.match(await (await search()).text(), /cannot use \[redacted\] here/);
   });
 });
+
+test('A Gateway that starts while a key file is being written waits for it to settle', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'psb-hot-'));
+  mkdirSync(join(root, 'keys'));
+  const file = join(root, 'keys', 'exa.txt');
+  writeFileSync(file, K(1).slice(0, 14));
+  setTimeout(() => writeFileSync(file, K(1)), 50);
+  const seen = [];
+  try {
+    await serve(config(), async (_u, o) => { seen.push(keyOf(o)); return answer(); }, async ({ post }) => {
+      assert.equal((await post('/exa/search', { query: 'q' })).status, 200);
+      assert.deepEqual(seen, [K(1)]);
+    }, { keyFolder: keyFolderAt(join(root, 'config.json')) });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

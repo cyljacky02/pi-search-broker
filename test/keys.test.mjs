@@ -142,18 +142,16 @@ test('A Gateway serves the Accounts in key files, reports skipped lines and leav
   } finally { await gateway.stop(); b.cleanup(); }
 });
 
-test('Without any Account in config.json or key files a Gateway does not start, and says where keys go', async () => {
+test('Without any Account a Gateway serves, and the first key saved is used', async () => {
   const b = brokerDir([], { 'tavily.txt': '# paste Tavily keys here\n' });
-  const port = await freePort();
   const gateway = createGateway(loadConfig(b.configPath), { store: memoryStore(), keyFolder: keyFolderAt(b.configPath) });
   try {
-    await assert.rejects(gateway.start({ port }), (err) => {
-      assert.equal(err.code, 'ENOACCOUNTS');
-      assert.ok(err.message.includes(join(b.dir, 'keys')), err.message);
-      return true;
-    });
-    await assertPortAvailable(port, 'a Gateway without Accounts releases the Port');
+    await gateway.start({ port: 0 });
+    assert.deepEqual((await gateway.control.status()).accounts, []);
     assert.deepEqual(b.readJson('keys.index.json'), { version: 1, accounts: [] });
+    writeFileSync(join(b.dir, 'keys', 'tavily.txt'), 'tvly-fake-key-aaaa\n');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal((await gateway.control.status()).accounts.length, 1);
   } finally { await gateway.stop(); b.cleanup(); }
 });
 
@@ -167,7 +165,7 @@ test('Emptied key files also empty the index, so offline status stops listing th
   writeFileSync(join(b.dir, 'keys', 'tavily.txt'), '# no keys any more\n');
   const second = createGateway(loadConfig(b.configPath), { store: memoryStore(), keyFolder: keyFolderAt(b.configPath) });
   try {
-    await assert.rejects(second.start({ port: 0 }), { code: 'ENOACCOUNTS' });
+    await second.start({ port: 0 });
     assert.deepEqual(b.readJson('keys.index.json'), { version: 1, accounts: [] });
   } finally { await second.stop(); b.cleanup(); }
 });

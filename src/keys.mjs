@@ -177,7 +177,7 @@ export function statKeyFolder(dir) {
 }
 
 /**
- * The key folder a Gateway reads when it starts, next to the config at `configPath`. Each write returns key-free notes.
+ * The key folder a Gateway reads when it starts and after each change, next to the config at `configPath`. Each write returns key-free notes.
  *   dir                       where key files live
  *   read()                    readKeyFolder(dir)
  *   stat()                    statKeyFolder(dir)

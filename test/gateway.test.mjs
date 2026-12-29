@@ -3,6 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { once } from 'node:events';
 import { serve, config, exa, tavily, json, secret, flakyStore, freePort, assertPortAvailable, onServerRequest } from './helpers.mjs';
 import { probeHealth } from '../src/control.mjs';
 import { createGateway } from '../src/gateway.mjs';
@@ -39,7 +41,6 @@ test('A Gateway validates every resolved Account credential before writing state
   const cases = [
     { accounts: [tavily('t', '$MISSING')], error: /empty or unset/ },
     { accounts: [tavily('t', 'short')], error: /Missing real apiKey/ },
-    { accounts: [tavily('t', 'REPLACE_TAVILY_KEY')], error: /No search Accounts yet/ },
     { accounts: [tavily('a', '$SHARED'), tavily('b', 'secret-without-provider-prefix')], error: /Duplicate apiKey/ },
     { accounts: [{ ...exa('e', 'exa-aaaaaaaa'), adminKey: '$MISSING_ADMIN' }], error: /empty or unset/ },
     { accounts: [{ ...exa('e', 'exa-aaaaaaaa'), adminKey: 'REPLACE_ADMIN_KEY' }], error: /Missing real adminKey/ },
@@ -426,4 +427,24 @@ test('With syncing off (reconcileIntervalMs 0), a Gateway never asks the Provide
     assert.equal(checks, 0);
     assert.equal((await status()).accounts[0].balance.source, 'hint');
   }, { reconcileFetch: async () => { checks++; return json({}); } });
+});
+
+test('A hand-off lets the next process start once state is saved, and reports when the last reply is fully sent', async () => {
+  const big = 'x'.repeat(8 * 1024 * 1024);
+  const gateway = createGateway(config(exa('exa-1', 'exa-key-aaaaaaaa')), { fetchImpl: async () => json({ results: [], big, costDollars: { total: 0.007 } }) });
+  const { port } = await gateway.start({ port: 0 });
+  const socket = connect(port, '127.0.0.1');
+  const body = JSON.stringify({ query: 'q' });
+  socket.write(`POST /exa/search HTTP/1.1\r\nhost: x\r\nx-api-key: ${secret}\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
+  await once(socket, 'readable'); // the reply has started, and this client is not reading it
+  const { flushed } = await gateway.handOff();
+  let done = false;
+  flushed.then(() => { done = true; });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(done, false);
+  let received = 0;
+  socket.on('data', (d) => { received += d.length; });
+  await flushed;
+  await once(socket, 'close');
+  assert.ok(received > big.length);
 });

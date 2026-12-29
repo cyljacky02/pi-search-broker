@@ -103,7 +103,7 @@ export function createBalanceChecks({
       const outcome = await check(account, { force });
       if (outcome.skipped) { results.push({ id: account.id, skipped: outcome.skipped }); continue; }
       // The key may have left its key file while the Provider was answering.
-      if (!accounts.includes(account)) { results.push({ id: account.id, skipped: 'removed' }); continue; }
+      if (!accounts.some((a) => a.id === account.id)) { results.push({ id: account.id, skipped: 'removed' }); continue; }
       pool.recordBalanceCheck(account.id, outcome);
       results.push(outcome instanceof Error ? { id: account.id, error: outcome.message } : { id: account.id, remaining: outcome.remaining });
     }

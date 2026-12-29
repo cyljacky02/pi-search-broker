@@ -4,9 +4,10 @@
 //   (run directly) the process itself: serve, and follow edits to its own code and to config.json
 //
 // Node never reloads imported modules, so new code needs a new process. The running one starts a successor that inherits
-// the listening socket. The successor loads everything first; only then does the old one stop accepting, finish what it
-// accepted and save its state. Connections made meanwhile wait in the socket's queue. If the successor fails at any
-// point, the old process serves again.
+// the listening socket. The successor loads its code first; only then does the old one stop accepting, finish what it
+// accepted and save its state. Connections made meanwhile wait in the socket's queue. The old process keeps a second
+// handle on the socket until the successor serves, so if that fails it serves again and the queue is not lost.
+//   successor: loaded -> old: socket -> successor: ready (returns a handle) -> old: go -> successor: serving
 // Only node: modules are imported statically: the code fingerprint must be taken before the broker's modules load.
 import { closeSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -15,7 +16,6 @@ import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
 const SOURCE_DIR = dirname(SELF);
-const INHERITED_FD = 3;
 const START_TIMEOUT_MS = 10000;
 const CHECK_MS = 5000;
 /** A successor waits for a moment without requests, but not for longer than this. */
@@ -23,6 +23,10 @@ const MAX_DEFER_MS = 10 * 60 * 1000;
 /** With no request for this long, or with its code uninstalled for a minute, the process exits. */
 const IDLE_EXIT_MS = 24 * 60 * 60 * 1000;
 const CODE_GONE_MS = 60 * 1000;
+/** A successor that failed is tried again after this long even without another edit: the cause may have been temporary. */
+const RETRY_MS = 10 * 60 * 1000;
+/** How long the old process stays to finish sending replies to slow clients. */
+const FLUSH_MS = 60 * 1000;
 const WAIT_RETRY_MS = 10;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
@@ -38,11 +42,11 @@ function openLog(configPath) {
 /** The Node binary to run: this process's own, unless pi is a compiled binary (then `node` from PATH). */
 const nodeBinary = () => (/^node(\.exe)?$/i.test(basename(process.execPath)) ? process.execPath : 'node');
 
-function launch({ configPath, env = process.env, node = nodeBinary(), checkMs, extraArgs = [], inherit = null }) {
+function launch({ configPath, env = process.env, node = nodeBinary(), checkMs, extraArgs = [] }) {
   const log = openLog(configPath);
   try {
     const args = [SELF, '--config', configPath, ...(checkMs ? ['--check-ms', String(checkMs)] : []), ...extraArgs];
-    return spawn(node, args, { detached: true, cwd: dirname(configPath), env, stdio: ['ignore', log, log, inherit ?? 'ignore', 'ipc'] });
+    return spawn(node, args, { detached: true, cwd: dirname(configPath), env, stdio: ['ignore', log, log, 'ipc'] });
   } finally {
     closeSync(log);
   }
@@ -57,7 +61,7 @@ function messageFrom(child, timeoutMs) {
       settle(value);
     };
     const fail = (message, code) => finish(reject, Object.assign(new Error(message), { code }));
-    const onMessage = (m) => (m.state === 'failed' ? fail(m.message, m.code) : finish(resolve, m));
+    const onMessage = (m, handle) => (m.state === 'failed' ? fail(m.message, m.code) : finish(resolve, { ...m, handle }));
     const onError = (err) => fail(`it could not be started (${err.code ?? err.name})`, 'EDAEMON');
     const onExit = (code, signal) => fail(`it exited early (${signal ?? code}); see broker.log`, 'EDAEMON');
     const timer = timeoutMs ? setTimeout(() => fail('it did not answer in time; see broker.log', 'EDAEMON'), timeoutMs) : null;
@@ -104,14 +108,14 @@ async function run(argv) {
   const option = (name) => { const i = argv.indexOf(name); return i < 0 ? null : argv[i + 1]; };
   const configPath = option('--config');
   const checkMs = Number(option('--check-ms') ?? CHECK_MS);
-  const inherited = option('--inherit'); // "host:port" of the socket on INHERITED_FD
+  const inherited = option('--inherit'); // "host:port" of the socket the previous process will send
   const wait = argv.includes('--wait');
   const log = (line) => console.log(`${new Date().toISOString()} [${process.pid}] ${line}`);
   // The starter may be gone, or stop listening, at any time.
-  const tell = (message) => new Promise((resolve) => { if (process.connected) process.send(message, () => resolve()); else resolve(); });
+  const tell = (message, handle) => new Promise((resolve) => { if (process.connected) process.send(message, handle, () => resolve()); else resolve(); });
   process.on('error', () => {});
 
-  let current = fingerprint(configPath);
+  const current = fingerprint(configPath);
   const [{ createGateway }, { loadConfig, defaultStatePath, VERSION }, { fileStore }, { keyFolderAt }] = await Promise.all([
     import('./gateway.mjs'), import('./config.mjs'), import('./pool/store.mjs'), import('./keys.mjs')
   ]);
@@ -133,58 +137,82 @@ async function run(argv) {
     }
   }
 
+  let handle = null;
   if (inherited) {
-    const go = new Promise((resolve, reject) => {
-      process.once('message', resolve);
+    const next = () => new Promise((resolve, reject) => {
+      process.once('message', (_message, received) => resolve(received));
       process.once('disconnect', () => reject(new Error('the previous process went away')));
     });
-    await tell({ state: 'ready' });
+    const socket = next();
+    await tell({ state: 'loaded' });
+    handle = await socket;
+    const go = next();
+    await tell({ state: 'ready' }, handle);
     await go;
-    if (inherited !== address) closeSync(INHERITED_FD);
+    if (inherited !== address) { handle.close(); handle = null; }
   }
-  const { notes } = await serve(inherited === address ? { fd: INHERITED_FD } : {});
+  const { notes } = await serve({ handle });
   for (const note of notes) log(note);
   log(`serving on ${address} (version ${VERSION})`);
   await tell({ state: 'serving', notes });
   if (process.connected) process.disconnect();
 
   let stopping = false;
+  let handingOver = false; // then handOver() decides how to stop
+  async function exit(reason) {
+    log(`${reason}: finishing in-flight requests and exiting`);
+    await gateway.stop();
+    process.exit(0);
+  }
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
       stopping = true;
-      log(`${signal}: finishing in-flight requests`);
-      gateway.stop().finally(() => process.exit(0));
+      if (!handingOver) exit(signal);
     });
   }
 
   /** Replace this process with one that runs the code and config on disk. Resolves only if that failed. */
-  async function succeed() {
+  async function handOver() {
     log('code or config changed: starting a successor');
+    handingOver = true;
     let successor;
+    let spare = null; // our second handle on the listening socket
     let handedOff = false;
     try {
-      successor = launch({ configPath, checkMs, extraArgs: ['--inherit', address], inherit: gateway.fd });
-      await messageFrom(successor, START_TIMEOUT_MS);
-      if (stopping) { successor.kill(); return; }
+      successor = launch({ configPath, checkMs, extraArgs: ['--inherit', address] });
+      const answer = () => messageFrom(successor, START_TIMEOUT_MS);
+      await answer(); // loaded
+      const ready = answer();
+      successor.send({ state: 'socket' }, gateway.handle);
+      ({ handle: spare } = await ready);
+      if (stopping) throw new Error('this process was asked to stop');
       handedOff = true;
-      await gateway.handOff();
-      const serving = messageFrom(successor, START_TIMEOUT_MS);
+      const { flushed } = await gateway.handOff();
+      const serving = answer();
       successor.send({ state: 'go' });
       await serving;
+      spare.close();
       log(`replaced by ${successor.pid}`);
+      if (stopping) successor.kill('SIGTERM'); // the signal was meant for the broker, not for this process
+      await Promise.race([flushed, sleep(FLUSH_MS)]);
       process.exit(0);
     } catch (err) {
-      log(`the successor failed: ${err.message}; this process keeps serving`);
+      log(`the successor failed: ${err.message}`);
       if (successor?.pid && successor.exitCode === null && successor.signalCode === null) {
         const gone = new Promise((resolve) => { successor.once('exit', resolve); });
         successor.kill('SIGKILL');
         await gone;
       }
-      if (handedOff && !stopping) await serve();
+      if (handedOff && !stopping) await serve({ handle: spare });
+      else spare?.close();
+      handingOver = false;
+      if (stopping) await exit('signal during the hand-over');
+      log('this process keeps serving');
     }
   }
 
   let changed = null; // the edit waiting to be applied: { print, since }
+  let failed = null; // the edit that did not work: { print, at }
   let codeGoneAt = 0;
   for (;;) {
     await sleep(checkMs);
@@ -194,23 +222,19 @@ async function run(argv) {
     if (print === null) {
       codeGoneAt ||= Date.now();
       if (Date.now() - codeGoneAt < CODE_GONE_MS) continue;
-      log('the broker code is gone: exiting');
-      await gateway.stop();
-      process.exit(0);
+      return exit('the broker code is gone');
     }
     codeGoneAt = 0;
     if (!inFlight && Date.now() - lastRequestAt > IDLE_EXIT_MS) {
-      log('no requests for a day: exiting');
-      await gateway.stop();
-      process.exit(0);
+      return exit('no requests for a day');
     }
-    if (print === current) { changed = null; continue; }
+    if (print === current || (print === failed?.print && Date.now() - failed.at < RETRY_MS)) { changed = null; continue; }
     // Two equal looks in a row: an update that is still writing files is left alone.
     if (changed?.print !== print) { changed = { print, since: changed?.since ?? Date.now() }; continue; }
     if (inFlight && Date.now() - changed.since < MAX_DEFER_MS) continue;
-    current = print; // a failed update is not tried again until something changes
     changed = null;
-    await succeed();
+    await handOver();
+    failed = { print, at: Date.now() };
   }
 }
 

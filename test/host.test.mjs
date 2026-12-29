@@ -817,9 +817,8 @@ test('First start without a config creates a private config and key file templat
   const h = new BrokerHost({ configPath, env, store: memoryStore(), newConfig: { port } });
   try {
     const first = await h.acquire();
-    assert.equal(first.role, 'offline');
-    assert.equal(first.issue.level, 'warning');
-    assert.match(first.issue.message, /No search Accounts yet: put your API keys in .*keys \(exa\.txt, tavily\.txt\)/);
+    assert.equal(first.role, 'owner');
+    assert.equal(first.issue, null);
     const config = JSON.parse(readFileSync(configPath, 'utf8'));
     assert.match(config.gateway.token, /^[0-9a-f]{64}$/);
     assert.deepEqual(config.accounts, [], 'no placeholder Accounts');
@@ -830,17 +829,13 @@ test('First start without a config creates a private config and key file templat
     assert.deepEqual(JSON.parse(readFileSync(join(agentDir, 'web-search.json'), 'utf8')),
       { exaApiKey: '$PI_SEARCH_BROKER_TOKEN', tavilyApiKey: '$PI_SEARCH_BROKER_TOKEN' });
     const notes = h.takeNotes().join('\n');
-    assert.match(notes, /Created the search broker config/);
+    assert.match(notes, /Created the search broker config\. Put your API keys in .*keys \(exa\.txt, tavily\.txt\)/);
     assert.match(notes, /Added exaApiKey and tavilyApiKey/);
     assert.ok(!notes.includes(config.gateway.token));
-    // The user pastes a key. Key files are read again only at /reload (or a takeover), not on every search.
+    // The user pastes a key: no /reload.
     writeFileSync(join(brokerDir, 'keys', 'tavily.txt'), 'tvly-fake-key-aaaa\n');
-    assert.equal((await h.ensure()).role, 'offline');
-    await h.release();
-    const second = await h.acquire();
-    assert.equal(second.role, 'owner');
-    assert.equal(second.issue, null);
-    assert.deepEqual((await second.control.status()).accounts.map((a) => a.id), ['tavily-78809fd3']);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual((await first.control.status()).accounts.map((a) => a.id), ['tavily-78809fd3']);
   } finally {
     await h.release();
     rmSync(dir, { recursive: true, force: true });
@@ -923,7 +918,7 @@ test('pi extension: registers /broker, shows a footer status, re-reads config on
   }
 });
 
-test('pi extension: without a running Gateway the footer says why, and placeholder Accounts never count as credit', async () => {
+test('pi extension: without usable keys the footer says so, and placeholder Accounts never count as credit', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-search-broker-footer-'));
   const brokerDir = join(dir, 'pi-search-broker');
   const configPath = join(brokerDir, 'config.json');
@@ -941,9 +936,9 @@ test('pi extension: without a running Gateway the footer says why, and placehold
     createExtension({ getHost: () => host })(pi);
     // First start: no keys yet.
     await handlers.session_start({ reason: 'startup' }, ctx);
-    assert.equal(host.view.role, 'offline');
-    assert.equal(statuses.at(-1)[1], 'search: broker not running (no keys yet)');
-    // An older config with only the example Accounts init used to write: the Gateway cannot start.
+    assert.equal(host.view.role, 'owner');
+    assert.equal(statuses.at(-1)[1], 'search: no keys yet');
+    // An older config with only the example Accounts init used to write: the Gateway serves nothing.
     await handlers.session_shutdown({ reason: 'reload' }, ctx);
     const cfg = JSON.parse(readFileSync(configPath, 'utf8'));
     cfg.accounts = [
@@ -952,15 +947,12 @@ test('pi extension: without a running Gateway the footer says why, and placehold
     ];
     writeFileSync(configPath, JSON.stringify(cfg));
     await handlers.session_start({ reason: 'reload' }, ctx);
-    assert.equal(host.view.role, 'offline');
-    assert.equal(statuses.at(-1)[1], 'search: broker not running (no keys yet)', 'example Accounts are no keys');
-    await commands.broker.handler('doctor', ctx);
-    assert.match(notes.at(-1)[0], /\[warn\] This pi process could not start the Gateway: Search broker: No search Accounts yet/);
-    assert.doesNotMatch(notes.at(-1)[0], /Start pi with the extension installed/);
+    assert.equal(host.view.role, 'owner');
+    assert.equal(statuses.at(-1)[1], 'search: no keys yet', 'example Accounts are no keys');
     await commands.broker.handler('status', ctx);
     const report = notes.at(-1)[0];
-    assert.match(report, /exa-promo-01 \[exa\] not set up: its key in config\.json is still an example value/);
-    assert.match(report, /tavily-free-01 \[tavily\] not set up/);
+    assert.match(report, /exa-promo-01 in config\.json is not set up: its key is still an example value/);
+    assert.match(report, /tavily-free-01 in config\.json is not set up/);
     assert.doesNotMatch(report, /\$60|1,000cr/, 'example Accounts never show credit');
   } finally {
     await handlers.session_shutdown?.({ reason: 'quit' }, ctx);

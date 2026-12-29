@@ -80,11 +80,10 @@ function keyFileAccounts(keyFolder, fromConfig) {
  * Every Account a starting Gateway serves: config.json Accounts with resolved credentials, then key-file Accounts.
  * Placeholder Accounts (config.json keys that are still example values) never serve; once key files add an Account
  * they are `replaced` (the caller removes them from config.json). A key-file key already used in config.json is
- * skipped. Records the key-file Accounts in the key index, and throws ENOACCOUNTS when there is nothing to serve, unless
- * `allowEmpty` (the background process waits for keys while serving).
- * Returns { accounts, replaced, notes } (notes are key-free).
+ * skipped. Records the key-file Accounts in the key index. There may be none yet: the first key saved is picked up live.
+ * Returns { accounts, fromConfig, replaced, notes } (notes are key-free).
  */
-function accountsToServe(config, keyFolder, secretOptions, allowEmpty) {
+function accountsToServe(config, keyFolder, secretOptions) {
   const placeholders = config.accounts.filter((a) => isPlaceholderSource(a.apiKey)).map((a) => a.id);
   const fromConfig = resolveAccountCredentials({ ...config, accounts: config.accounts.filter((a) => !placeholders.includes(a.id)) }, secretOptions).accounts;
   const { fromKeyFiles, notes } = keyFileAccounts(keyFolder, fromConfig);
@@ -92,11 +91,6 @@ function accountsToServe(config, keyFolder, secretOptions, allowEmpty) {
   const replaced = fromKeyFiles.length ? placeholders : [];
   if (!replaced.length) for (const id of placeholders) notes.push(`${id} in config.json is not set up: its key is still an example value`);
   const accounts = [...fromConfig, ...fromKeyFiles];
-  if (!accounts.length && !allowEmpty) {
-    notes.push(...keyFolder.saveIndex([]));
-    const where = keyFolder.dir ? ` in ${keyFolder.dir} (exa.txt, tavily.txt)` : ' to config.json';
-    throw Object.assign(new Error(`No search Accounts yet: put your API keys${where}, one per line, then /reload in pi (or restart the standalone gateway)`), { code: 'ENOACCOUNTS' });
-  }
   notes.push(...keyFolder.saveIndex(fromKeyFiles));
   return { accounts, fromConfig, replaced, notes };
 }
@@ -106,6 +100,9 @@ const SHUTTING_DOWN = 'Gateway is shutting down';
 const BALANCE_SYNC_SPACING_MS = 250;
 /** A key file changed more recently than this may still be half written: keep the last Accounts until it settles. */
 const KEY_SETTLE_MS = 250;
+const isFresh = (changedAt) => Math.abs(Date.now() - changedAt) < KEY_SETTLE_MS; // file times are real time, not `clock`
+/** When to ask again after a key check that proved nothing (Provider or network trouble). */
+const KEY_CHECK_RETRY_MS = 60 * 1000;
 /** How long a hand-off waits for accepted connections that never send a request. */
 const HAND_OFF_PATIENCE_MS = 2000;
 const shuttingDown = () => Object.assign(new Error(SHUTTING_DOWN), { statusCode: 503 });
@@ -137,14 +134,15 @@ function createGate() {
 
 /**
  * The loopback HTTP endpoint pi-web-access sends Exa and Tavily requests to. A Gateway serves once:
- *   start({ port?, host?, fd?, unref? }) -> { port, url, notes }
+ *   start({ port?, host?, handle?, unref? }) -> { port, url, notes }
  *                                                    bind the Port, read key files and resolve credentials, load the
  *                                                    Account pool and serve; notes are key-free messages for the user
  *   stop()                                           refuse new work, cancel balance checks, let in-flight work
  *                                                    settle, release the Port
- *   handOff()                                        stop accepting, serve what was accepted, then stop(): new
- *                                                    connections wait for whoever else holds the listening socket
- *   fd, activity()                                   the listening socket, and { inFlight, lastRequestAt }
+ *   handOff() -> { flushed }                         stop accepting, serve what was accepted, then stop(); connections
+ *                                                    made meanwhile wait for whoever else holds the listening socket.
+ *                                                    `flushed` resolves when the last reply is fully sent
+ *   handle, activity()                               the listening socket, and { inFlight, lastRequestAt }
  *   control                                          broker control for this process (see control.mjs)
  *
  * @param store           account pool state store (default: in memory; the host and CLI pass a fileStore)
@@ -153,7 +151,7 @@ function createGate() {
  * @param secretOptions   environment and command runner for Account credentials, resolved only after binding the Port
  * @param keyFolder       key files to read after binding the Port (keys.mjs keyFolderAt; default: none)
  * @param logger          optional (line) => void
- * @param background      this is the background process (daemon.mjs): serve even before there is any Account
+ * @param background      this is the background process (daemon.mjs), not a pi session: shown in status
  */
 export function createGateway(config, {
   store = memoryStore(), fetchImpl = fetch, reconcileFetch = fetch, clock = realClock, secretOptions = {}, keyFolder = noKeyFolder, logger = null, background = false
@@ -174,11 +172,19 @@ export function createGateway(config, {
     try { return keyFolder.stat(); } catch { return null; } // a missing folder: nothing to compare, keep what we have
   }
 
+  /** Wait out a key file that is being written right now, so a partial key is never read. */
+  async function keysSettled() {
+    for (let tries = 0; tries < 20; tries++) {
+      if (!isFresh(statKeys()?.changedAt ?? 0)) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
   // Read key files, resolve credentials and construct the writing Account pool only after the Port is bound.
   function assemble() {
     // Stat before reading: an edit in between leaves an old signature, so the next request reads again.
     let seen = statKeys();
-    const { accounts, fromConfig, replaced, notes } = accountsToServe(config, keyFolder, secretOptions, background);
+    const { accounts, fromConfig, replaced, notes } = accountsToServe(config, keyFolder, secretOptions);
     const secrets = secretsOf({ ...config, accounts });
     try {
       const requestBalanceSync = config.reconcileIntervalMs ? (id) => syncBalances(id) : null;
@@ -198,19 +204,20 @@ export function createGateway(config, {
        */
       const refreshKeys = () => {
         const current = statKeys();
-        if (!current || current.signature === seen?.signature || Math.abs(Date.now() - current.changedAt) < KEY_SETTLE_MS) return;
+        if (!current || current.signature === seen?.signature || isFresh(current.changedAt)) return;
         let next;
         try { next = keyFileAccounts(keyFolder, fromConfig); } catch { return; } // unreadable: keep the last Accounts
         seen = current;
-        const before = new Set(accounts.map((a) => a.id));
+        const before = new Map(accounts.map((a) => [a.id, JSON.stringify(a)]));
         accounts.splice(0, accounts.length, ...fromConfig, ...next.fromKeyFiles);
         for (const secret of secretsOf({ ...config, accounts })) if (!secrets.includes(secret)) secrets.push(secret);
         const added = accounts.filter((a) => !before.has(a.id));
-        const removed = [...before].filter((id) => !accounts.some((a) => a.id === id));
+        const removed = [...before.keys()].filter((id) => !accounts.some((a) => a.id === id));
         keyWarnings = [...next.notes, ...keyFolder.saveIndex(next.fromKeyFiles)];
         for (const note of keyWarnings) log(note);
         log(`key files changed: ${accounts.length} Accounts (added ${added.map((a) => a.id).join(', ') || 'none'}; removed ${removed.join(', ') || 'none'})`);
-        for (const account of added) syncBalances(account.id);
+        // Also a known key whose line changed, e.g. a service key was added.
+        for (const account of accounts) if (before.get(account.id) !== JSON.stringify(account)) syncBalances(account.id);
         checkNewKeys();
       };
       return { pool, broker, balanceChecks, notes, refreshKeys, keyWarnings: () => [...keyWarnings] };
@@ -302,10 +309,10 @@ export function createGateway(config, {
   server.requestTimeout = 60000;
   server.headersTimeout = 65000;
 
-  function bind(port, host, fd) {
+  function bind(port, host, handle) {
     return new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(fd === undefined ? { port, host } : { fd }, () => {
+      server.listen(handle ?? { port, host }, () => {
         server.off('error', reject);
         // From now on a server error (e.g. EMFILE on accept) is logged; with no listener it would crash the process.
         server.on('error', (err) => log(`Gateway server error: ${err?.code ?? err?.name ?? 'Error'}`));
@@ -320,19 +327,24 @@ export function createGateway(config, {
   }
 
   /**
-   * Bind the Port (or listen on `fd`, an inherited socket already bound to it), read key files and resolve all Account credentials, load the Account pool, and serve. Resolves with
+   * Bind the Port (or listen on `handle`, an inherited socket already bound to it), read key files and resolve all Account credentials, load the Account pool, and serve. Resolves with
    * the bound { port, url, notes }. Rejects with the Port released when the Port is taken,
-   * credentials cannot resolve or validate, there are no Accounts at all (ENOACCOUNTS: the key index is then emptied),
+   * credentials cannot resolve or validate,
    * the Account pool cannot load or save, or stop() began. Account pool state is never written on failure.
    * A Gateway serves once: a second call returns the first call's promise (its options are ignored).
    */
-  function start({ port = config.gateway.port, host = config.gateway.host, fd, unref = false } = {}) {
+  function start({ port = config.gateway.port, host = config.gateway.host, handle = null, unref = false } = {}) {
     if (!gate.open) return Promise.reject(shuttingDown());
     starting ??= (async () => {
-      await bind(port, host, fd);
+      await keysSettled();
+      if (!gate.open) throw shuttingDown();
+      // An inherited socket already owns the Port, so accept nothing before everything loaded: a failure then costs no
+      // request. Otherwise binding comes first, since only the Port owner may load and save the Account pool.
+      if (handle) serving = assemble();
+      await bind(port, host, handle);
       try {
         if (!gate.open) throw shuttingDown();
-        serving = assemble();
+        serving ??= assemble();
       } catch (err) {
         await release();
         throw err;
@@ -349,7 +361,10 @@ export function createGateway(config, {
             checking.add(account.id);
             gate.run(async () => {
               const result = await checkKey(account, { fetchImpl: reconcileFetch, signal: cancelChecks.signal });
-              if (!result) return; // proves nothing: `checking` keeps it from being asked again until a restart
+              if (!result) { // proves nothing about the key: ask again later
+                setTimeout(() => { checking.delete(account.id); if (gate.open) checkNewKeys(); }, KEY_CHECK_RETRY_MS).unref();
+                return;
+              }
               if (result.effect) log(`${account.id}: the Provider rejects this key (${result.tag ?? result.status})`);
               serving.pool.recordKeyCheck(account.id, result);
             }).catch(() => {}); // the key may be gone from its file by now
@@ -391,11 +406,13 @@ export function createGateway(config, {
     await Promise.race([served, patience]);
     clearTimeout(timeout);
     await stop(); // still waits for every admitted request
+    return { flushed: served };
   }
 
   return {
     start, stop, handOff, control,
-    get fd() { return server._handle?.fd; },
+    // Undocumented, but the only way to give another process this socket without that process accepting at once.
+    get handle() { return server._handle; },
     activity: () => ({ inFlight: gate.size, lastRequestAt })
   };
 }

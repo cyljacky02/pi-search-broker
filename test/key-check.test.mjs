@@ -131,3 +131,27 @@ test('A key-file problem the host already reported at startup is not repeated fr
   const s = await session({ ...snap(tavilyOk), keyWarnings: [warning] }, [`Search broker: ${warning}`]);
   assert.deepEqual(s.notices, [`Search broker: ${warning}`]);
 });
+
+test('Saving again while a new key is being checked does not lose the answer', async () => {
+  let answer;
+  const upstream = () => new Promise((resolve) => { answer = () => resolve(json({ detail: 'no' }, 401)); });
+  await gatewayWith({ 'tavily.txt': 'tvly-bogus-0123456789' }, upstream, async ({ status, save }) => {
+    await eventually(async () => typeof answer, 'function');
+    const first = answer;
+    save('tavily.txt', '# a comment\ntvly-bogus-0123456789');
+    await pause(300);
+    await status();
+    first();
+    await eventually(() => byStatus(status), ['auth']);
+  });
+});
+
+test('A key whose configured credit is spent is an outage too', async () => {
+  const s = await session(snap(account('exa-1', 'exa', 'active', { available: 0 }), tavilyOk));
+  assert.match(s.notices[0], /Exa.*exa-1 out of credit/s);
+});
+
+test('A session that joined a broker inside an older pi session is told how to move it', async () => {
+  const s = await session({ accounts: [tavilyOk] });
+  assert.match(s.notices[0], /older pi session.*cli\.mjs daemon/s);
+});

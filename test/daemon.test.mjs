@@ -114,14 +114,25 @@ test('A code update replaces the process without a failed request; a broken upda
   });
 });
 
-test('An update that fails only once it takes over gives the Port back to the old code', async () => {
-  await sandbox(async ({ start, health, edit }) => {
-    await start();
-    const first = await health();
-    edit('gateway.mjs', (s) => s.replace('function assemble() {', "function assemble() {\n    throw new Error('boom');"));
-    await pause(1500);
-    assert.equal((await until(health, 'the old code serves again')).pid, first.pid);
-  });
+test('An update that fails only once it takes over gives the Port back to the old code, without a failed request', async () => {
+  for (const fault of ["throw new Error('boom');", 'process.exit(7);']) {
+    await sandbox(async ({ root, start, health, status, edit }) => {
+      await start();
+      const first = await health();
+      let stop = false;
+      const failures = [];
+      const load = Array.from({ length: 20 }, async () => {
+        while (!stop) { try { await status(); } catch (err) { failures.push(err.cause?.code ?? err.message); } await pause(5); }
+      });
+      edit('gateway.mjs', (s) => s.replace('function assemble() {', `function assemble() {\n    ${fault}`));
+      await until(() => readFileSync(join(root, 'broker.log'), 'utf8').includes('the successor failed'), 'the takeover failed');
+      await pause(200);
+      stop = true;
+      await Promise.all(load);
+      assert.deepEqual(failures, []);
+      assert.equal((await health()).pid, first.pid);
+    });
+  }
 });
 
 test('Editing config.json applies too: a new Gateway token, and a new port', async () => {

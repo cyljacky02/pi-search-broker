@@ -26,11 +26,12 @@ export function providerTotals(snapshot) {
  * by itself within minutes, so it is not an outage. A Provider without any Account is simply not used.
  */
 export function outages(snapshot) {
+  const spent = (a) => a.status === 'active' && a.available === 0; // null: unknown balance, still usable
   const down = [];
   for (const provider of Object.keys(PROVIDERS)) {
     const accounts = snapshot.accounts.filter((a) => a.provider === provider);
-    if (accounts.length && accounts.every((a) => a.status !== 'active' && a.status !== 'cooldown')) {
-      down.push({ provider, reasons: accounts.map((a) => `${a.id} ${healthText(a)}`) });
+    if (accounts.length && accounts.every((a) => spent(a) || (a.status !== 'active' && a.status !== 'cooldown'))) {
+      down.push({ provider, reasons: accounts.map((a) => `${a.id} ${spent(a) ? 'out of credit' : healthText(a)}`) });
     }
   }
   return down;
@@ -84,9 +85,8 @@ function healthText(a) {
 const FOOTER_MODE = Object.freeze({ http: ' [shared]' });
 
 /** Why this process could not start a Gateway (the host's offline view carries one as issue.reason). */
-export const OFFLINE_REASON = Object.freeze({ NO_ACCOUNTS: 'no-accounts', PORT_TAKEN: 'port-taken', START_FAILED: 'start-failed' });
+export const OFFLINE_REASON = Object.freeze({ PORT_TAKEN: 'port-taken', START_FAILED: 'start-failed' });
 const OFFLINE_FOOTER = Object.freeze({
-  [OFFLINE_REASON.NO_ACCOUNTS]: 'no keys yet',
   [OFFLINE_REASON.PORT_TAKEN]: 'port in use, see /broker doctor',
   [OFFLINE_REASON.START_FAILED]: 'see /broker doctor'
 });
