@@ -1,7 +1,9 @@
 // CLI and the shared account-command parser, through main() with an in-process control and a loopback Gateway.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -271,4 +273,12 @@ test('daemon waits for the Port, and says so when the background gateway already
     assert.equal(asked.length, 1);
     assert.match(lines.at(-1), /already running/);
   } finally { await cleanup(); }
+});
+
+test('The CLI runs when it is started through a symlinked path', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'psb-link-'));
+  try {
+    symlinkSync(fileURLToPath(new URL('../src', import.meta.url)), join(dir, 'src'));
+    assert.match(execFileSync(process.execPath, [join(dir, 'src', 'cli.mjs'), 'help'], { encoding: 'utf8' }), /Pi Search Broker/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

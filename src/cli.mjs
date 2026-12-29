@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
 import { defaultConfigPath, loadConfig, writeFirstConfig, defaultStatePath, webSearchFragment, secretsOf, PROVIDER_NAMES } from './config.mjs';
 import { createGateway } from './gateway.mjs';
+import { isMainModule } from './files.mjs';
 import { fileStore } from './pool/store.mjs';
 import { baseUrl, connectControl } from './control.mjs';
 import { startDaemon } from './daemon.mjs';
@@ -128,6 +128,6 @@ export async function main(argv, {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }
