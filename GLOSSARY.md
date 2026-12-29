@@ -54,6 +54,14 @@ _Avoid_: Balance check, reconciliation
 The remaining credit as reported by the provider's own balance endpoint. When an account has one, it is the account's credit, less what the broker has spent through it since the report. An account with neither a provider balance nor allocations has an unknown balance: it is used until the provider says it is out of credit.
 _Avoid_: Reconciled balance, remote balance
 
+**Key check**:
+Asking a provider, without spending credit, whether it accepts a new account's key. It is not an attempt.
+_Avoid_: Probe, validation
+
+**Outage**:
+A provider none of whose accounts can serve until someone acts or credit resets. A cooldown is not an outage.
+_Avoid_: Downtime
+
 ### Running the broker
 
 **Broker**:
@@ -69,8 +77,16 @@ The loopback HTTP endpoint that pi-web-access sends Exa and Tavily requests to i
 _Avoid_: Server, proxy
 
 **Port owner**:
-The single process on a machine that runs the gateway on the fixed port. Every other pi process is a **client** of it and takes over the port when the owner exits.
+The single process on a machine that runs the gateway on the fixed port, normally the **background process**. Every pi process is a **client** of it. Where the background process cannot run, a pi process is the port owner and another takes over when it exits.
 _Avoid_: Host, leader, primary
+
+**Background process**:
+The broker's own process, started by whichever pi process first finds nobody serving, that runs the gateway independently of any session.
+_Avoid_: Daemon (outside code), service
+
+**Successor**:
+The new background process that takes over the port, with the code and config now on disk, from the running one.
+_Avoid_: Replacement, worker
 
 **Paused**:
 The broker's state after it fails to save account state: no new attempt starts until a save succeeds. An attempt that was billed or possibly billed just before the failed save is reported to the client as aborted, so it is not retried elsewhere.

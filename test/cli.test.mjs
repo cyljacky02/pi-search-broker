@@ -1,7 +1,9 @@
 // CLI and the shared account-command parser, through main() with an in-process control and a loopback Gateway.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -252,5 +254,31 @@ test('Offline status lists placeholder Accounts as not set up and counts no cred
     assert.match(text, /tavily-real \[tavily\] active/);
     assert.match(text, /exa-promo-01 \[exa\] not set up: its key in config\.json is still an example value/);
     assert.doesNotMatch(text, /\$60/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('daemon waits for the Port, and says so when the background gateway already runs', async () => {
+  const { configPath, cleanup } = await setup();
+  const lines = [];
+  const asked = [];
+  const run = (snapshot) => main(['daemon', '--config', configPath], {
+    out: (l) => lines.push(l), env: {}, connect: async () => ({ status: async () => snapshot }),
+    daemon: async (o) => { asked.push(o); return { pid: 42, notes: [] }; }
+  });
+  try {
+    assert.equal(await run({ accounts: [], background: false }), 0);
+    assert.equal(asked[0].wait, true);
+    assert.match(lines.at(-1), /serving on http:.*pid 42/);
+    assert.equal(await run({ accounts: [], background: true }), 0);
+    assert.equal(asked.length, 1);
+    assert.match(lines.at(-1), /already running/);
+  } finally { await cleanup(); }
+});
+
+test('The CLI runs when it is started through a symlinked path', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'psb-link-'));
+  try {
+    symlinkSync(fileURLToPath(new URL('../src', import.meta.url)), join(dir, 'src'));
+    assert.match(execFileSync(process.execPath, [join(dir, 'src', 'cli.mjs'), 'help'], { encoding: 'utf8' }), /Pi Search Broker/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

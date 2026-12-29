@@ -21,6 +21,28 @@ export function providerTotals(snapshot) {
   return totals;
 }
 
+/**
+ * Providers that cannot serve any search until someone acts or credit resets: [{ provider, reasons }]. A cooldown ends
+ * by itself within minutes, so it is not an outage. A Provider without any Account is simply not used.
+ */
+export function outages(snapshot) {
+  const spent = (a) => a.status === 'active' && a.available === 0; // null: unknown balance, still usable
+  const down = [];
+  for (const provider of Object.keys(PROVIDERS)) {
+    const accounts = snapshot.accounts.filter((a) => a.provider === provider);
+    if (accounts.length && accounts.every((a) => spent(a) || (a.status !== 'active' && a.status !== 'cooldown'))) {
+      down.push({ provider, reasons: accounts.map((a) => `${a.id} ${spent(a) ? 'out of credit' : healthText(a)}`) });
+    }
+  }
+  return down;
+}
+
+/** What to tell the user about an outage. Pasting a key into the key file is always enough. */
+export function outageText({ provider, reasons }) {
+  const shown = reasons.slice(0, 3).join(', ') + (reasons.length > 3 ? ` and ${reasons.length - 3} more` : '');
+  return `Search broker: ${PROVIDERS[provider].label} searches are failing: no working key (${shown}). Add a key to keys/${provider}.txt; it is used as soon as you save.`;
+}
+
 /** "$41.20", "$41.20+?" when some usable Accounts have an unknown balance, or "?" when all of them do. */
 function creditText(provider, t) {
   if (t.unknown && t.unknown === t.usable) return '?';
@@ -59,13 +81,12 @@ function healthText(a) {
   return `${a.status}${why}${a.retryAt ? ` until ${a.retryAt}` : ''}`;
 }
 
-// Footer suffix by broker control mode: another process owns the gateway.
+// Footer suffix by broker control mode: another pi process owns the gateway (the background process is the normal case).
 const FOOTER_MODE = Object.freeze({ http: ' [shared]' });
 
 /** Why this process could not start a Gateway (the host's offline view carries one as issue.reason). */
-export const OFFLINE_REASON = Object.freeze({ NO_ACCOUNTS: 'no-accounts', PORT_TAKEN: 'port-taken', START_FAILED: 'start-failed' });
+export const OFFLINE_REASON = Object.freeze({ PORT_TAKEN: 'port-taken', START_FAILED: 'start-failed' });
 const OFFLINE_FOOTER = Object.freeze({
-  [OFFLINE_REASON.NO_ACCOUNTS]: 'no keys yet',
   [OFFLINE_REASON.PORT_TAKEN]: 'port in use, see /broker doctor',
   [OFFLINE_REASON.START_FAILED]: 'see /broker doctor'
 });
@@ -77,9 +98,10 @@ export function offlineLine(reason) {
 
 /** One-line footer text, e.g. "search: exa $41.20+? (2/3) · tavily 1,840cr (2/2)". */
 export function statusLine(snapshot, { mode } = {}) {
+  const down = new Set(outages(snapshot).map((o) => o.provider));
   const parts = Object.entries(providerTotals(snapshot))
-    .map(([p, t]) => `${p} ${creditText(p, t)} (${t.usable}/${t.total})`);
-  return `search: ${parts.join(' · ') || 'no accounts'}${snapshot.persistence?.state === 'unavailable' ? ' [storage error; paused]' : ''}${FOOTER_MODE[mode] ?? ''}`;
+    .map(([p, t]) => `${p} ${down.has(p) ? 'DOWN' : creditText(p, t)} (${t.usable}/${t.total})`);
+  return `search: ${parts.join(' · ') || 'no keys yet'}${snapshot.persistence?.state === 'unavailable' ? ' [storage error; paused]' : ''}${snapshot.background ? '' : FOOTER_MODE[mode] ?? ''}`;
 }
 
 export function statusReport(snapshot, { mode, url } = {}) {
@@ -99,6 +121,7 @@ export function statusReport(snapshot, { mode, url } = {}) {
     if (a.balance?.syncError) lines.push(`  balance sync failed at ${a.balance.syncError.at}: ${a.balance.syncError.message}`);
     if (a.lastRequestId) lines.push(`  last request id: ${a.lastRequestId}`);
   }
+  for (const warning of snapshot.keyWarnings ?? []) lines.push(`key files: ${warning}`);
   for (const p of snapshot.placeholders ?? []) {
     lines.push(`${p.id} [${p.provider}] not set up: its key in config.json is still an example value. Put real keys in key files, or remove it.`);
   }

@@ -152,6 +152,12 @@ const exa = Object.freeze({
     return out;
   },
 
+  /**
+   * Is a key accepted? /search with an empty body: Exa checks the key first, then rejects the body, so nothing is
+   * billed (observed live, docs/research/exa.md). `accepted` is the reply only a working key gets.
+   */
+  keyCheck: Object.freeze({ path: '/search', body: Object.freeze({}), accepted: 400 }),
+
   /** Team Management API: needs a service key that Exa support enables; may lag usage by up to 5 minutes. */
   balance: Object.freeze({
     url: 'https://admin-api.exa.ai/team-management/credits',
@@ -228,6 +234,9 @@ const tavily = Object.freeze({
     } else message = `Tavily returned HTTP ${status}`;
     return { detail: { error: clip(message, secrets) } };
   },
+
+  // Tavily checks the body before the key, so an empty /search proves nothing; its balance sync rejects bad keys instead.
+  keyCheck: null,
 
   /** GET /usage works with any key; its own rate limit is 10 requests per 10 minutes. */
   balance: Object.freeze({

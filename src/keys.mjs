@@ -1,8 +1,8 @@
 // Key files: keys/<provider>*.txt next to the config, one Provider API key per line, each key one Account.
 // A key file is the only source of its Accounts (docs/adr/0001-key-files-own-their-accounts.md): keys are never copied
 // into config.json, and an Account id is the file name plus a fingerprint of its key, so it never changes or gets reused.
-// Key files are read only when a local Gateway starts. Warnings name files and line numbers, never key contents.
-import { readdirSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+// Only a serving Gateway reads key files: when it starts, and again when a file changes. Warnings name files and line numbers, never key contents.
+import { readdirSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { PROVIDER_NAMES, validateAllocation, isRealKey, hasControlCharacters, removeAccounts } from './config.mjs';
@@ -162,9 +162,25 @@ export function readKeyFolder(dir) {
 }
 
 /**
- * The key folder a Gateway reads when it starts, next to the config at `configPath`. Each write returns key-free notes.
+ * A cheap fingerprint of the key files in `dir` (about 16 µs), without reading them: { signature, changedAt }.
+ * changedAt is the newest file or folder change time, in ms. Any edit, rename, addition or removal changes the signature.
+ */
+export function statKeyFolder(dir) {
+  const folder = statSync(dir);
+  let changedAt = folder.ctimeMs;
+  const parts = readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.txt')).sort().map((name) => {
+    const s = statSync(join(dir, name));
+    changedAt = Math.max(changedAt, s.ctimeMs);
+    return [name, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':');
+  });
+  return { signature: parts.join('|'), changedAt };
+}
+
+/**
+ * The key folder a Gateway reads when it starts and after each change, next to the config at `configPath`. Each write returns key-free notes.
  *   dir                       where key files live
  *   read()                    readKeyFolder(dir)
+ *   stat()                    statKeyFolder(dir)
  *   saveIndex(accounts)       record the key-file Accounts just read (id, provider, allocations, balanceSyncable; never
  *                             keys) for offline status
  *   removePlaceholders(ids)   key files replaced these example Accounts: remove them from config.json
@@ -174,6 +190,7 @@ export function keyFolderAt(configPath) {
   return {
     dir,
     read: () => readKeyFolder(dir),
+    stat: () => statKeyFolder(dir),
     saveIndex(accounts) {
       try {
         // balanceSyncable tells offline status which saved Provider balances still describe an Account, without its keys.
@@ -198,6 +215,7 @@ export function keyFolderAt(configPath) {
 export const noKeyFolder = Object.freeze({
   dir: null,
   read: () => ({ accounts: [], warnings: [], origins: new Map() }),
+  stat: () => ({ signature: '', changedAt: 0 }),
   saveIndex: () => [],
   removePlaceholders: () => []
 });
@@ -218,13 +236,13 @@ export function readKeyIndex(indexPath) {
 const TEMPLATE_TEXT = Object.freeze({
   tavily: [
     '# Tavily API keys for the search broker, one key per line.',
-    '# Then run /reload in pi (or restart the standalone gateway).',
+    '# Save the file and it is live: the next search uses it.',
     '# The broker asks Tavily for each key\'s balance, so nothing else is needed here.',
     '# More files work too, for example tavily-team.txt. Keep this folder private.'
   ],
   exa: [
     '# Exa API keys for the search broker, one key per line.',
-    '# Then run /reload in pi (or restart the standalone gateway).',
+    '# Save the file and it is live: the next search uses it.',
     '# A normal Exa key cannot read its balance: the broker uses it until Exa says it is out of credit,',
     '# then waits for the monthly reset. For exact balances and promo expiry dates, add the team\'s service key:',
     '#     exa-xxxxxxxx  admin=<service key>',

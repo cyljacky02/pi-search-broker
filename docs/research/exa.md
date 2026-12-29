@@ -329,6 +329,8 @@ Per-URL `/contents` failures arrive in `statuses` inside a 200 (§2.3) and are n
 
 ---
 
+**Free key check (observed live 2026-12-29, undocumented):** `POST /search` with the body `{}` returns 400 `INVALID_REQUEST_BODY` for a working key, 403 `TEAM_BLOCKED` for a blocked team and 401 `INVALID_API_KEY` for an unknown key. The key is checked before the body, and no `costDollars` is returned. Tavily's `/search` checks the body first (422 for any key), so it cannot be used this way; its `/usage` returns 401 for an unknown key.
+
 ## 8. Best practices for agent and LLM use
 
 From the [best practices](https://exa.ai/docs/search/best-practices), [search quickstart](https://exa.ai/docs/search/quickstart), and [contents quickstart](https://exa.ai/docs/contents/quickstart) pages:

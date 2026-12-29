@@ -1,6 +1,7 @@
-// Private file writes shared by the config (config.mjs) and the Account pool state (pool/store.mjs).
-import { mkdirSync, writeFileSync, renameSync, chmodSync, unlinkSync } from 'node:fs';
+// File helpers: private writes shared by the config (config.mjs) and the Account pool state (pool/store.mjs).
+import { mkdirSync, writeFileSync, renameSync, chmodSync, unlinkSync, realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
 /** Replace `path` with `value` as JSON: write a temp file (mode 0600) next to it, then rename it into place. */
@@ -15,4 +16,9 @@ export function atomicWriteJson(path, value) {
     try { unlinkSync(temp); } catch { /* no-op */ }
     throw err;
   }
+}
+
+/** Whether the module at `url` is the script Node was started with. Node resolves symlinks in the former only. */
+export function isMainModule(url, script = process.argv[1]) {
+  try { return realpathSync(script) === realpathSync(fileURLToPath(url)); } catch { return false; }
 }

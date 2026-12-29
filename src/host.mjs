@@ -4,10 +4,10 @@
 // subagents load it again inside the same process, and every terminal is another process. So:
 //  - one host object per process (globalThis singleton survives /reload re-imports), reference-counted
 //    by session_start / session_shutdown;
-//  - one Port owner per machine (the fixed loopback port); other processes are its clients;
-//  - a client takes over the port when the owner exits (ensure() is called before each search tool call);
-//  - the first start creates the config and key file templates (keys.mjs); key files are read only when this process
-//    starts a Gateway (pi startup, /reload, takeover), never while it waits for keys.
+//  - one Port owner per machine (the fixed loopback port), normally the background process (daemon.mjs); pi processes
+//    are its clients and start it when nobody serves (ensure() is called before each search tool call);
+//  - where the background process cannot run, a pi process serves, and another takes over when it exits;
+//  - the first start creates the config and key file templates (keys.mjs); only the Gateway reads key files.
 //
 // What the host has decided is one view: { role, control, issue, url }
 //   role     'owner' | 'client' | 'offline' (nobody serves and this process could not) | 'unconfigured' | 'idle'
@@ -26,12 +26,12 @@ import {
   piWebSearchConfigPath, readPiWebSearchConfig, addBrokerKeySources, piWiringIssues, gatewayControlIssue, runDoctor
 } from './doctor.mjs';
 import { realClock } from './clock.mjs';
+import { startDaemon } from './daemon.mjs';
 
 const HOST_KEY = Symbol.for('pi-search-broker.host');
 
 /** The offline issue for a Gateway that could not start, worded for the user (never with secrets). */
 function startIssue(err, config) {
-  if (err.code === 'ENOACCOUNTS') return { level: 'warning', reason: OFFLINE_REASON.NO_ACCOUNTS, message: `Search broker: ${err.message}` };
   if (err.code === 'EADDRINUSE') {
     return { level: 'error', reason: OFFLINE_REASON.PORT_TAKEN, message: `Port ${config.gateway.port} is used by another program (not the broker). Change gateway.port.` };
   }
@@ -50,11 +50,11 @@ export class BrokerHost {
   #logger;
   #piConfigPath;
   #newConfig;
+  #startDaemon;
   #config = null;
   #view = IDLE;
   #gateway = null;      // this process's Gateway while it is the Port owner
   #checkedAt = 0;       // when a client last saw the Port owner answer
-  #waitingForKeys = false; // no Accounts at the last start: key files are read again at /reload, not per search
   #ensuring = null;
   #releasing = null;    // latest zero-reference cleanup, chained after any earlier cleanup
   #savedEnv = null;
@@ -64,11 +64,12 @@ export class BrokerHost {
    * Everything the host creates (the gateway, its upstream and balance calls, health probes) uses these.
    * @param store         account pool store for an owned gateway (default: pool-state.json next to the config)
    * @param piConfigPath  pi-web-access's web-search.json (default: where pi-web-access looks, given `env`)
+   * @param startDaemon   starts the background Gateway (daemon.mjs); without it this process serves in-process
    * @param newConfig     settings for a config this host creates on first start, e.g. { port } (tests)
    */
   constructor({
     env = process.env, configPath = defaultConfigPath(env), fetchImpl = fetch, now = () => Date.now(), store = null, logger = null,
-    piConfigPath = null, newConfig = {}
+    piConfigPath = null, newConfig = {}, startDaemon = null
   } = {}) {
     // getHost() reads these two on host objects from any module version, so they stay public.
     this.version = VERSION;
@@ -82,6 +83,7 @@ export class BrokerHost {
     this.#logger = logger;
     this.#piConfigPath = piConfigPath;
     this.#newConfig = newConfig;
+    this.#startDaemon = startDaemon;
   }
 
   /** The latest decision, without looking at the port again. */
@@ -111,7 +113,6 @@ export class BrokerHost {
       await this.#stopGateway();
       this.#restoreEnvironment();
       this.#config = null;
-      this.#waitingForKeys = false;
       this.#view = IDLE;
     })();
     this.#releasing = releasing;
@@ -167,7 +168,7 @@ export class BrokerHost {
     try {
       createConfig(this.#configPath, this.#newConfig);
       const keys = writeKeyFileTemplates(this.#configPath);
-      this.#notes.push(`Search broker: Created the search broker config. Put your API keys in ${keys} (exa.txt, tavily.txt), then /reload.`);
+      this.#notes.push(`Search broker: Created the search broker config. Put your API keys in ${keys} (exa.txt, tavily.txt), one per line; they are used as soon as you save.`);
       return true;
     } catch {
       return false;
@@ -186,13 +187,17 @@ export class BrokerHost {
     if (this.#view.role === 'client' && this.#now() - this.#checkedAt < PROBE_CACHE_MS) return;
     const remote = httpControl(config, { fetchImpl: this.#fetchImpl });
     if (await this.#join(remote)) return;
-    if (this.refs === 0 || this.#waitingForKeys) return;
+    if (this.refs === 0) return;
     try {
+      if (this.#startDaemon && await this.#background()) {
+        if (await this.#join(remote)) return;
+        throw new Error('the background Gateway started but does not answer; see broker.log');
+      }
+      if (this.refs === 0) return;
       await this.#listen(config);
       this.#decide('owner', this.#gateway.control);
     } catch (err) {
       if (err.code === 'EADDRINUSE' && await this.#join(remote)) return;
-      this.#waitingForKeys = err.code === 'ENOACCOUNTS';
       const offline = offlineControl(config, { statePath: this.#statePath, indexPath: keyIndexPathOf(this.#configPath), fetchImpl: this.#fetchImpl });
       this.#decide('offline', offline, startIssue(err, config));
     }
@@ -209,6 +214,22 @@ export class BrokerHost {
     const issue = gatewayControlIssue(health, baseUrl(this.#config), remote.mode);
     this.#decide('client', remote, issue ? { level: 'warning', message: `Search broker: ${issue}` } : null);
     return true;
+  }
+
+  /**
+   * Have the background process serve. False when it cannot run here, so this process serves instead; a Gateway start
+   * error (EADDRINUSE included) is thrown like #listen()'s.
+   */
+  async #background() {
+    try {
+      const { notes } = await this.#startDaemon({ configPath: this.#configPath, env: this.#env });
+      for (const note of notes) this.#notes.push(`Search broker: ${note}`);
+      return true;
+    } catch (err) {
+      if (err.code !== 'EDAEMON') throw err;
+      this.#notes.push(`Search broker: the background Gateway could not run (${err.message}), so this pi process serves instead.`);
+      return false;
+    }
   }
 
   /** Become the Port owner. On failure the Gateway has already released the Port and written nothing. */
@@ -269,7 +290,7 @@ export class BrokerHost {
 export function getHost(options) {
   const existing = globalThis[HOST_KEY];
   if (existing && (existing.version === VERSION || existing.refs > 0)) return existing;
-  const host = new BrokerHost(options);
+  const host = new BrokerHost({ startDaemon, ...options });
   globalThis[HOST_KEY] = host;
   return host;
 }

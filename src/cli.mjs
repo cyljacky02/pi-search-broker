@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
 import { defaultConfigPath, loadConfig, writeFirstConfig, defaultStatePath, webSearchFragment, secretsOf, PROVIDER_NAMES } from './config.mjs';
 import { createGateway } from './gateway.mjs';
+import { isMainModule } from './files.mjs';
 import { fileStore } from './pool/store.mjs';
 import { baseUrl, connectControl } from './control.mjs';
+import { startDaemon } from './daemon.mjs';
 import { runDoctor, formatChecks } from './doctor.mjs';
 import { usage, parseCommand, runCommand } from './commands.mjs';
 import { redact, PROVIDERS } from './providers.mjs';
@@ -14,6 +15,7 @@ const PREFIX = 'node src/cli.mjs';
 const STATUS_LABEL = Object.freeze({ 'in-process': 'live', http: 'live', offline: 'offline, from the state file' });
 const CLI_ONLY = [
   { name: 'init', args: '', help: 'create a private config and key files (never overwrites)' },
+  { name: 'daemon', args: '', help: 'run the gateway in the background; waits for the port if another pi process has it' },
   { name: 'serve', args: '', help: 'run the gateway in the foreground (standalone mode)' },
   { name: 'fragment', args: '', help: 'print the web-search.json settings for standalone use' }
 ];
@@ -46,7 +48,7 @@ function parseArgs(argv, env) {
  * @param signals  where serve listens for SIGINT / SIGTERM (default: process; tests pass an EventEmitter)
  */
 export async function main(argv, {
-  out = console.log, err = console.error, env = process.env, fetchImpl = fetch, connect = connectControl, signals = process
+  out = console.log, err = console.error, env = process.env, fetchImpl = fetch, connect = connectControl, signals = process, daemon = startDaemon
 } = {}) {
   const { words, configPath } = parseArgs(argv, env);
   const [cmd = 'help'] = words;
@@ -63,7 +65,7 @@ export async function main(argv, {
       return 0;
     }
     const command = parseCommand(words, { prefix: PREFIX });
-    if (!command && !['serve', 'fragment'].includes(cmd)) { out(HELP); return 0; }
+    if (!command && !['daemon', 'serve', 'fragment'].includes(cmd)) { out(HELP); return 0; }
     if (command?.error) { err(command.error); return 1; }
 
     if (cmd === 'doctor') {
@@ -79,6 +81,15 @@ export async function main(argv, {
     const config = loadConfig(configPath);
     secrets = secretsOf(config);
     if (cmd === 'fragment') { out(JSON.stringify(webSearchFragment(config.gateway), null, 2)); return 0; }
+    if (cmd === 'daemon') {
+      const running = await (await connect({ config, ...savedStatePaths(configPath), fetchImpl })).status().catch(() => null);
+      if (running?.background) { out('The background gateway is already running. It follows edits by itself.'); return 0; }
+      out(`Starting the background gateway. If a pi session has port ${config.gateway.port}, this waits until that session exits.`);
+      const { pid, notes } = await daemon({ configPath, env, wait: true });
+      for (const note of notes) out(note);
+      out(`Background gateway serving on ${baseUrl(config)} (pid ${pid})`);
+      return 0;
+    }
     if (cmd === 'serve') {
       const gateway = createGateway(config, {
         store: fileStore(defaultStatePath(configPath)), fetchImpl, reconcileFetch: fetchImpl, secretOptions: { env },
@@ -117,6 +128,6 @@ export async function main(argv, {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }
