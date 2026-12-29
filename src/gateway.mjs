@@ -57,17 +57,9 @@ async function readBody(req, maxBytes = 1024 * 1024) {
   }
 }
 
-/**
- * Every Account a starting Gateway serves: config.json Accounts with resolved credentials, then key-file Accounts.
- * Placeholder Accounts (config.json keys that are still example values) never serve; once key files add an Account
- * they are `replaced` (the caller removes them from config.json). A key-file key already used in config.json is
- * skipped. Records the key-file Accounts in the key index, and throws ENOACCOUNTS when there is nothing to serve.
- * Returns { accounts, replaced, notes } (notes are key-free).
- */
-function accountsToServe(config, keyFolder, secretOptions) {
+/** The key-file Accounts that can serve beside `fromConfig`, and key-free notes about skipped files, lines and keys. */
+function keyFileAccounts(keyFolder, fromConfig) {
   const files = keyFolder.read();
-  const placeholders = config.accounts.filter((a) => isPlaceholderSource(a.apiKey)).map((a) => a.id);
-  const fromConfig = resolveAccountCredentials({ ...config, accounts: config.accounts.filter((a) => !placeholders.includes(a.id)) }, secretOptions).accounts;
   const owners = new Map(fromConfig.map((a) => [a.apiKey, a.id]));
   const ids = new Set(fromConfig.map((a) => a.id));
   const notes = [...files.warnings];
@@ -78,6 +70,20 @@ function accountsToServe(config, keyFolder, secretOptions) {
     else if (ids.has(account.id)) notes.push(`${origin} skipped: config.json already has an Account named ${account.id}`);
     else fromKeyFiles.push(account);
   }
+  return { fromKeyFiles, notes };
+}
+
+/**
+ * Every Account a starting Gateway serves: config.json Accounts with resolved credentials, then key-file Accounts.
+ * Placeholder Accounts (config.json keys that are still example values) never serve; once key files add an Account
+ * they are `replaced` (the caller removes them from config.json). A key-file key already used in config.json is
+ * skipped. Records the key-file Accounts in the key index, and throws ENOACCOUNTS when there is nothing to serve.
+ * Returns { accounts, replaced, notes } (notes are key-free).
+ */
+function accountsToServe(config, keyFolder, secretOptions) {
+  const placeholders = config.accounts.filter((a) => isPlaceholderSource(a.apiKey)).map((a) => a.id);
+  const fromConfig = resolveAccountCredentials({ ...config, accounts: config.accounts.filter((a) => !placeholders.includes(a.id)) }, secretOptions).accounts;
+  const { fromKeyFiles, notes } = keyFileAccounts(keyFolder, fromConfig);
   // Only key-file Accounts that actually serve replace the placeholders; until then they stay, not set up.
   const replaced = fromKeyFiles.length ? placeholders : [];
   if (!replaced.length) for (const id of placeholders) notes.push(`${id} in config.json is not set up: its key is still an example value`);
@@ -88,12 +94,14 @@ function accountsToServe(config, keyFolder, secretOptions) {
     throw Object.assign(new Error(`No search Accounts yet: put your API keys${where}, one per line, then /reload in pi (or restart the standalone gateway)`), { code: 'ENOACCOUNTS' });
   }
   notes.push(...keyFolder.saveIndex(fromKeyFiles));
-  return { accounts, replaced, notes };
+  return { accounts, fromConfig, replaced, notes };
 }
 
 const SHUTTING_DOWN = 'Gateway is shutting down';
 /** Pause between Accounts when syncing all balances, so a pool of keys does not ask a Provider all at once. */
 const BALANCE_SYNC_SPACING_MS = 250;
+/** A key file changed more recently than this may still be half written: keep the last Accounts until it settles. */
+const KEY_SETTLE_MS = 250;
 const shuttingDown = () => Object.assign(new Error(SHUTTING_DOWN), { statusCode: 503 });
 
 /**
@@ -149,9 +157,15 @@ export function createGateway(config, {
   let starting = null;
   let stopping = null;
 
+  function statKeys() {
+    try { return keyFolder.stat(); } catch { return null; } // a missing folder: nothing to compare, keep what we have
+  }
+
   // Read key files, resolve credentials and construct the writing Account pool only after the Port is bound.
   function assemble() {
-    const { accounts, replaced, notes } = accountsToServe(config, keyFolder, secretOptions);
+    // Stat before reading: an edit in between leaves an old signature, so the next request reads again.
+    let seen = statKeys();
+    const { accounts, fromConfig, replaced, notes } = accountsToServe(config, keyFolder, secretOptions);
     const secrets = secretsOf({ ...config, accounts });
     try {
       const requestBalanceSync = config.reconcileIntervalMs ? (id) => syncBalances(id) : null;
@@ -162,7 +176,28 @@ export function createGateway(config, {
       const broker = createBroker({ pool, limits: config, secrets, fetchImpl, clock });
       // The Account pool loaded and saved: only now do placeholders leave config.json for good.
       notes.push(...keyFolder.removePlaceholders(replaced));
-      return { pool, broker, balanceChecks, notes };
+
+      /**
+       * Key files are state, not startup input: called before every request and status, it makes the Accounts match the
+       * files. `accounts` and `secrets` are shared with the pool, balance checks and broker, so they change in place.
+       * Secrets only grow: an Attempt on a removed key may still be in flight and its reply must stay redacted.
+       */
+      const refreshKeys = () => {
+        const current = statKeys();
+        if (!current || current.signature === seen?.signature || Math.abs(Date.now() - current.changedAt) < KEY_SETTLE_MS) return;
+        let next;
+        try { next = keyFileAccounts(keyFolder, fromConfig); } catch { return; } // unreadable: keep the last Accounts
+        seen = current;
+        const before = new Set(accounts.map((a) => a.id));
+        accounts.splice(0, accounts.length, ...fromConfig, ...next.fromKeyFiles);
+        for (const secret of secretsOf({ ...config, accounts })) if (!secrets.includes(secret)) secrets.push(secret);
+        const added = accounts.filter((a) => !before.has(a.id));
+        const removed = [...before].filter((id) => !accounts.some((a) => a.id === id));
+        for (const note of [...next.notes, ...keyFolder.saveIndex(next.fromKeyFiles)]) log(note);
+        log(`key files changed: ${accounts.length} Accounts (added ${added.map((a) => a.id).join(', ') || 'none'}; removed ${removed.join(', ') || 'none'})`);
+        for (const account of added) syncBalances(account.id);
+      };
+      return { pool, broker, balanceChecks, notes, refreshKeys };
     } catch (err) {
       // Only the Gateway holds resolved credentials; callers cannot redact them after a startup failure.
       if (err instanceof Error) {
@@ -187,7 +222,7 @@ export function createGateway(config, {
       if (!serving || !server.listening) return { state: 'down' };
       return { state: 'running', version: VERSION, control: gate.open ? 'ready' : 'unavailable' };
     },
-    status: () => admitted(() => serving.pool.snapshot()),
+    status: () => admitted(() => { serving.refreshKeys(); return serving.pool.snapshot(); }),
     enable: (id) => admitted(() => serving.pool.enable(id)),
     disable: (id) => admitted(() => serving.pool.disable(id)),
     setSpent: (id, allocationId, amount) => admitted(() => serving.pool.setSpent(id, allocationId, amount)),
@@ -201,6 +236,7 @@ export function createGateway(config, {
     // Stop spending upstream credits once the client has gone away.
     const clientGone = new AbortController();
     res.on('close', () => { if (!res.writableFinished) clientGone.abort(); });
+    serving.refreshKeys();
     const result = await serving.broker.execute(route, body, { headers: req.headers, signal: clientGone.signal });
     if (result.status !== CLIENT_CLOSED) reply(res, result.status, result.body);
   }

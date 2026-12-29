@@ -66,12 +66,14 @@ export function createBalanceChecks({
    */
   async function run(accountId, { force = false } = {}) {
     // The account itself (with its keys) is needed before any request, and the pool hands out no accounts.
-    const targets = accountId ? [accounts.find((a) => a.id === accountId) ?? throwUnknownAccount()] : accounts;
+    const targets = accountId ? [accounts.find((a) => a.id === accountId) ?? throwUnknownAccount()] : [...accounts];
     const results = [];
     for (const [i, account] of targets.entries()) {
       if (i && spacingMs && !signal.aborted) await new Promise((resolve) => setTimeout(resolve, spacingMs).unref?.());
       const outcome = await check(account, { force });
       if (outcome.skipped) { results.push({ id: account.id, skipped: outcome.skipped }); continue; }
+      // The key may have left its key file while the Provider was answering.
+      if (!accounts.includes(account)) { results.push({ id: account.id, skipped: 'removed' }); continue; }
       pool.recordBalanceCheck(account.id, outcome);
       results.push(outcome instanceof Error ? { id: account.id, error: outcome.message } : { id: account.id, remaining: outcome.remaining });
     }

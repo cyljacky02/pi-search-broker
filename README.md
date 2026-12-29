@@ -74,7 +74,7 @@ The design decisions below are backed by the research notes in [`docs/research/`
 
 ### Key files
 
-A **key file** is a plain text file in the `keys` folder. Each line holds one API key, and each key is one Account. The key file is the only source of its Accounts: edit it, then `/reload`. The decision record is [docs/adr/0001-key-files-own-their-accounts.md](docs/adr/0001-key-files-own-their-accounts.md).
+A **key file** is a plain text file in the `keys` folder. Each line holds one API key, and each key is one Account. The key file is the only source of its Accounts: save it and the next search in any pi session uses it, with no `/reload`. The decision record is [docs/adr/0001-key-files-own-their-accounts.md](docs/adr/0001-key-files-own-their-accounts.md).
 
 ```text
 ~/.pi/agent/pi-search-broker/keys/
@@ -99,7 +99,7 @@ A **key file** is a plain text file in the `keys` folder. Each line holds one AP
 - **Running out.** A key that runs out is parked, not deleted: synced keys until a sync shows credit again, others until the 1st of next month (UTC).
 - **Account ids** are the file name plus the first 8 hex characters of the key's SHA-256, for example `exa-promo-3f9a1c2e`. Removing a line removes its Account, but its saved spend stays in `pool-state.json`; put the key back and the Account continues where it was. Moving a key to another file gives it a new id.
 - **Mistakes are skipped, not fatal.** An unusable line (too short, an example value, control characters, a bad `expires=`, or an `admin=` that is unusable or not on an Exa key) is skipped. A file with a bad settings line, or a bad file name, is skipped as a whole. A key that is already listed in an earlier file (by file name), or used by an Account in `config.json`, is skipped too. pi shows each case by file and line number, never the key. The Gateway only refuses to start when there is no Account at all.
-- **When they are read.** Key files are read only when a pi process becomes the Port owner and starts the Gateway: at pi startup, `/reload`, or a takeover. Status, `doctor` and joining another process's Gateway never read them, and when a start finds no Account at all, pi waits for `/reload` instead of re-reading them on every search. A starting Gateway then writes `keys.index.json` next to the config, which lists the ids and Allocations of the key-file Accounts it read but no keys (it is emptied when there are none), so offline `status` can show them.
+- **When they are read.** Only the process that runs the Gateway reads key files: when it starts, and before the next request or status after a file changed (once the change is 250 ms old). If there is no Account at all when it starts, it does not serve, and pi waits for `/reload`. Status, `doctor` and joining another process's Gateway never read them. After each read the Gateway writes `keys.index.json` next to the config, which lists the ids and Allocations of the key-file Accounts but no keys, so offline `status` can show them. Accounts in `config.json` are read only at start.
 - **Placeholders.** Once key files hold a usable key, Accounts in `config.json` whose key is still an example value (such as `REPLACE_…` from older versions of `init`) are removed from `config.json`. Until then, status lists them as "not set up" and never counts their Allocations as credit.
 - Keys stay only in the key files: they are never copied into `config.json`. Keep the folder out of cloud sync and Git.
 
